@@ -6,7 +6,16 @@
         <p class="page-desc">{{ meta.desc }}</p>
       </div>
       <div class="page-actions">
-        <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
+        <button
+          v-if="isCueModule || meta.key === 'runway'"
+          class="btn primary"
+          data-testid="open-import"
+          type="button"
+          @click="openImport"
+        >
+          联排导入音轨凭证
+        </button>
+        <button v-else class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows">
@@ -60,6 +69,7 @@
             >
               {{ action }}
             </button>
+            <span v-if="!meta.actions.length" class="empty-state">凭证由联排导入与音控签到驱动</span>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -75,12 +85,50 @@
         <h3>登记{{ meta.entity }}</h3>
         <label v-for="field in meta.fields" :key="field" class="create-field">
           <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
+          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="requiredSet.has(field)" />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
           <button class="btn primary" data-testid="submit-create" type="submit" :disabled="creating">
             {{ creating ? '提交中…' : '确认登记' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="showImport" class="modal-backdrop" data-testid="import-modal">
+      <form class="modal" @submit.prevent="submitImport">
+        <h3>联排导入音控对照表</h3>
+        <p class="page-desc">台口、场次、节目编号、排练码、音轨编号必须与演出节目对应；缺项会暂存为草稿，补齐同一行后恢复。</p>
+        <label v-for="field in importFields" :key="field" class="create-field">
+          <span>{{ field }}</span>
+          <input v-model="importValues[field]" :data-testid="`import-${field}`" :placeholder="field === '审核结论' ? '通过彩排审核' : ''" />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="showImport = false">取消</button>
+          <button class="btn primary" data-testid="submit-import" type="submit" :disabled="creating">
+            {{ creating ? '导入中…' : '确认导入' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="actionDialog.open" class="modal-backdrop" data-testid="action-modal">
+      <form class="modal" @submit.prevent="submitActionDialog">
+        <h3>{{ actionDialog.action }}</h3>
+        <label v-for="field in actionDialogFields" :key="field.name" class="create-field">
+          <span>{{ field.label }}</span>
+          <input
+            v-model="actionDialog.values[field.name]"
+            :data-testid="`action-field-${field.name}`"
+            :placeholder="field.placeholder"
+            required
+          />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="actionDialog.open = false">取消</button>
+          <button class="btn primary" data-testid="submit-action-dialog" type="submit" :disabled="creating">
+            {{ creating ? '提交中…' : '确认' }}
           </button>
         </div>
       </form>
@@ -99,6 +147,7 @@ import { computed, onMounted, ref } from 'vue'
 import {
   createEntry,
   downloadEntries,
+  importAudioCue,
   listEntries,
   moduleMeta,
   runAction as applyAction,
@@ -107,20 +156,34 @@ import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
+const isCueModule = meta.key === 'audio_cue'
+// 登记弹窗必填项：模块未声明时沿用前三个字段的旧约定。
+const requiredSet = new Set(meta.requiredFields ?? meta.fields.slice(0, 3))
+// 联排导入的确认条件：缺一即由后端点名并暂存草稿。
+const importFields = ['台口', '场次', '节目编号', '排练码', '音轨编号', '导入批次', '审核结论']
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
+const showImport = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const importValues = ref<Record<string, string>>({})
+const actionDialog = ref<{
+  open: boolean
+  action: string
+  row: EntryRow | null
+  values: Record<string, string>
+  fields: { name: string; label: string; placeholder: string }[]
+}>({ open: false, action: '', row: null, values: {}, fields: [] })
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
   {
     label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
+    value: rows.value.filter((row) => String(row.status) === (meta.statuses.includes('已试播') ? '已试播' : '已确认')).length,
   },
 ])
 const statusSummary = computed(() =>
@@ -129,6 +192,7 @@ const statusSummary = computed(() =>
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
+const actionDialogFields = computed(() => actionDialog.value.fields)
 
 function resetFilters() {
   filters.value = {}
@@ -150,6 +214,12 @@ function openCreate() {
   showCreate.value = true
 }
 
+function openImport() {
+  importValues.value = Object.fromEntries(importFields.map((field) => [field, '']))
+  errorMessage.value = ''
+  showImport.value = true
+}
+
 async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
@@ -165,10 +235,69 @@ async function submitCreate() {
   }
 }
 
-async function runAction(action: string, row: EntryRow) {
+async function submitImport() {
+  creating.value = true
   errorMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    // 联排导入统一走凭证导入接口；流程彩排页的入口只是同一个能力的快捷方式。
+    const result = await importAudioCue(importValues.value)
+    if (!result.ok) throw new Error(result.message)
+    showImport.value = false
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '联排导入失败'
+  } finally {
+    creating.value = false
+  }
+}
+
+function runAction(action: string, row: EntryRow) {
+  errorMessage.value = ''
+  if (action === '联排导入') {
+    openImport()
+    return
+  }
+  if (action === '编排节目') {
+    actionDialog.value = {
+      open: true,
+      action,
+      row,
+      values: { 排练码: String(row['排练码'] ?? '') },
+      fields: [{ name: '排练码', label: '排练码对应凭证', placeholder: '输入排练码核验音轨凭证' }],
+    }
+    return
+  }
+  if (action === '音控签到') {
+    actionDialog.value = {
+      open: true,
+      action,
+      row,
+      values: { actual_track: '' },
+      fields: [{ name: 'actual_track', label: '实际听到的轨号', placeholder: '核对实际响起的音轨编号，如 J01' }],
+    }
+    return
+  }
+  void dispatchAction(action, row, {})
+}
+
+async function submitActionDialog() {
+  const dialog = actionDialog.value
+  if (!dialog.row) return
+  const extra =
+    dialog.action === '音控签到'
+      ? { actual_track: dialog.values.actual_track }
+      : { values: { 排练码: dialog.values.排练码 } }
+  dialog.open = false
+  await dispatchAction(dialog.action, dialog.row, extra)
+}
+
+async function dispatchAction(
+  action: string,
+  row: EntryRow,
+  extra: { values?: Record<string, string>; actual_track?: string },
+) {
+  try {
+    const result = await applyAction(meta.key, Number(row.id), action, extra)
     if (!result.ok) throw new Error(result.message)
     await reload()
   } catch (error) {

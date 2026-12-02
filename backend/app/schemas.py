@@ -29,3 +29,6 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+    # 联排导入/编排核验携带的业务字段，以及音控签到时实际听到的轨号。
+    values: dict[str, Any] = Field(default_factory=dict)
+    actual_track: str | None = None

@@ -38,10 +38,21 @@ export async function runAction(
   key: string,
   id: number,
   action: string,
+  extra: { values?: Record<string, string>; actual_track?: string } = {},
 ): Promise<ActionResult> {
   const response = await request(`/api/${key}/${id}/actions`, {
     method: 'POST',
-    body: JSON.stringify({ action }),
+    body: JSON.stringify({ action, ...extra }),
+  })
+  return await response.json()
+}
+
+export async function importAudioCue(
+  values: Record<string, string>,
+): Promise<ActionResult> {
+  const response = await request('/api/audio_cue/import', {
+    method: 'POST',
+    body: JSON.stringify({ values }),
   })
   return await response.json()
 }
